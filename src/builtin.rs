@@ -1,6 +1,6 @@
 use rustyline::history::History;
 
-use super::{command::Command, Shell};
+use super::{Shell, command::Command};
 use std::collections::HashMap;
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -16,7 +16,7 @@ pub struct Context<'a> {
     pub shell: Option<Arc<Mutex<Shell>>>,
 }
 
-pub trait Builtin: Send + Sync {
+pub trait Builtin: Send + Sync + 'static {
     fn run(&self, ctx: Context) -> i32;
 }
 
@@ -60,7 +60,16 @@ impl Table {
 struct Prompt;
 impl Builtin for Prompt {
     fn run(&self, ctx: Context) -> i32 {
-        write!(ctx.out, "$ ").ok();
+        write!(
+            ctx.out,
+            "{} $ ",
+            env::current_dir()
+                .unwrap_or(PathBuf::new())
+                .to_str()
+                .unwrap_or("cant convert path")
+        )
+        .ok();
+        ctx.out.flush().ok();
         0
     }
 }
@@ -212,9 +221,13 @@ impl Builtin for HistoryCmd {
                 }
             };
 
-            std::io::BufReader::new(f).lines().for_each(|entry| {
-                shell.rl.add_history_entry(entry.unwrap()).ok();
-            });
+            for line_result in std::io::BufReader::new(f).lines() {
+                if let Ok(line) = line_result {
+                    shell.rl.add_history_entry(&line).ok();
+                } else {
+                    eprintln!("history: failed to read a line from the file");
+                }
+            }
             return 0;
         }
         // display history (last 20 entries by default)
@@ -240,7 +253,8 @@ impl Builtin for Exit {
     fn run(&self, ctx: Context) -> i32 {
         if let Some(shell_arc) = &ctx.shell {
             let mut shell = shell_arc.lock().unwrap_or_else(|_| std::process::exit(0));
-            shell.append_history_if_needed();
+            // nothing should be displayed after calling exit
+            let _ = shell.append_history_if_needed();
         }
 
         let code = ctx

@@ -1,4 +1,4 @@
 # fih
-interactive shell in rust
+an interactive shell
 
 build it for yourself and see

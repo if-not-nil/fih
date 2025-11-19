@@ -1,13 +1,104 @@
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+mod parser;
 
 mod builtin;
+use crate::builtin::Context;
 use crate::complete::ShellHelper;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::{CompletionType, Config, Editor};
 
+fn main() -> anyhow::Result<()> {
+    let shell = Arc::new(Mutex::new(Shell::new()));
+
+    // pass shell reference to table
+    shell.lock().unwrap().table.set_shell(shell.clone());
+
+    if let Ok(histfile) = std::env::var("HISTFILE") {
+        let mut sh = shell.lock().unwrap();
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).create(true).write(true).append(true);
+        let file = opts.open(&histfile)?;
+
+        use std::io::{BufRead, BufReader};
+
+        for line in BufReader::new(file).lines() {
+            if let Ok(entry) = line {
+                let _ = sh.rl.add_history_entry(entry);
+            }
+        }
+
+        sh.last_appended = sh.rl.history().iter().count();
+    }
+
+    loop {
+        let mut sh = shell.lock().unwrap();
+        let prompt = {
+            let table = sh.table.clone();
+            if let Some(prompt_builtin) = table.map.get("prompt") {
+                let mut buf = Vec::new();
+                {
+                    let mut writer = std::io::BufWriter::new(&mut buf);
+                    prompt_builtin.run(Context {
+                        args: &[],
+                        table: &table,
+                        out: &mut writer,
+                        err: &mut std::io::stderr(),
+                        shell: table.get_shell(),
+                    });
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            } else {
+                "$ ".to_string()
+            }
+        };
+
+        let readline = sh.rl.readline(&prompt);
+        let line = match readline {
+            Ok(line) => line,
+            Err(ReadlineError::Interrupted) => {
+                continue;
+            }
+            Err(ReadlineError::Eof) => {
+                println!("quitting...");
+                let _ = sh.append_history_if_needed();
+                break Ok(());
+            }
+            Err(err) => {
+                println!("readline error: {:?}", err);
+                let _ = sh.append_history_if_needed();
+                break Err(err.into());
+            }
+        };
+
+        let line = line.trim();
+        let raw = line;
+
+        // so that u can paste multiple lines in
+        for cmd in raw.split('\n') {
+            let cmd = cmd.trim();
+            if cmd.is_empty() {
+                continue;
+            }
+
+            let table = sh.table.clone();
+            sh.rl.add_history_entry(cmd).ok();
+            drop(sh);
+
+            let parsed = parser::Parser::parse(cmd);
+            if let Err(e) = parsed.eval(&table) {
+                eprintln!("fih internal error: {e}")
+            };
+
+            // reacquire shell lock for next iteration
+            sh = shell.lock().unwrap();
+        }
+    }
+}
 struct Shell {
     last_appended: usize, //last time histoey got appended
     rl: Editor<ShellHelper, DefaultHistory>,
@@ -34,17 +125,17 @@ impl Shell {
         }
     }
 
-    fn append_history_if_needed(&mut self) -> Option<()> {
+    fn append_history_if_needed(&mut self) -> anyhow::Result<bool> {
         let histfile = match std::env::var("HISTFILE") {
             Ok(v) if !v.is_empty() => v,
-            _ => return None, // not set
+            _ => return Ok(false), // not set
         };
 
         let history = self.rl.history();
         let total = history.iter().count();
 
         if self.last_appended >= total {
-            return None; // nothing new
+            return Ok(false); // nothing new
         }
 
         let new_entries = history
@@ -54,15 +145,11 @@ impl Shell {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let file = match std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .append(true)
             .write(true)
             .create(true)
-            .open(&histfile)
-        {
-            Ok(f) => f,
-            Err(_) => return None,
-        };
+            .open(&histfile)?;
 
         let mut writer = BufWriter::new(file);
 
@@ -70,77 +157,7 @@ impl Shell {
         let _ = writer.write(format!("{new_entries}\n").as_bytes());
 
         self.last_appended = total;
-        Some(())
-    }
-}
-
-fn main() {
-    let shell = Arc::new(Mutex::new(Shell::new()));
-
-    // pass shell reference to table
-    shell.lock().unwrap().table.set_shell(shell.clone());
-
-    if let Ok(histfile) = std::env::var("HISTFILE") {
-        // println!("trying to read history 1");
-        let mut sh = shell.lock().unwrap();
-
-        if let Ok(file) = std::fs::File::open(&histfile) {
-            // println!("trying to read history on startup");
-
-            use std::io::{BufRead, BufReader};
-
-            for line in BufReader::new(file).lines() {
-                if let Ok(entry) = line {
-                    // println!("got {entry}");
-                    let _ = sh.rl.add_history_entry(entry);
-                }
-            }
-
-            sh.last_appended = sh.rl.history().iter().count();
-        }
-    }
-
-    loop {
-        let mut sh = shell.lock().unwrap();
-        let readline = sh.rl.readline("$ ");
-        let line = match readline {
-            Ok(line) => line,
-            Err(ReadlineError::Interrupted) => {
-                continue;
-            }
-            Err(ReadlineError::Eof) => {
-                println!("quitting...");
-                sh.append_history_if_needed();
-                break;
-            }
-            Err(err) => {
-                println!("readline error: {:?}", err);
-                sh.append_history_if_needed();
-                break;
-            }
-        };
-
-        let line = line.trim();
-        let raw = line;
-
-        // so that u can paste multiple lines in
-        for cmd in raw.split('\n') {
-            let cmd = cmd.trim();
-            if cmd.is_empty() {
-                continue;
-            }
-
-            let table = sh.table.clone();
-            sh.rl.add_history_entry(cmd).ok();
-            drop(sh);
-
-            if let Some(pipeline) = pipeline::Pipeline::parse(cmd) {
-                pipeline.execute(&table);
-            }
-
-            // reacquire shell lock for next iteration
-            sh = shell.lock().unwrap();
-        }
+        Ok(true)
     }
 }
 
@@ -201,17 +218,20 @@ mod complete {
             // executables in PATH
             if let Ok(path_env) = std::env::var("PATH") {
                 for dir in std::env::split_paths(&path_env) {
-                    if let Ok(entries) = std::fs::read_dir(dir) {
-                        for entry in entries.flatten() {
-                            if let Ok(name) = entry.file_name().into_string() {
-                                if name.starts_with(prefix) && is_executable(&entry.path()) {
-                                    candidates.push(rustyline::completion::Pair {
-                                        display: name.clone(),
-                                        replacement: format!("{} ", name),
-                                    });
-                                }
-                            }
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let Ok(name) = entry.file_name().into_string() else {
+                            continue;
+                        };
+                        if !(name.starts_with(prefix) && is_executable(&entry.path())) {
+                            continue;
                         }
+                        candidates.push(rustyline::completion::Pair {
+                            display: name.clone(),
+                            replacement: format!("{} ", name),
+                        });
                     }
                 }
             }
@@ -243,21 +263,22 @@ mod complete {
 
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for entry in entries.flatten() {
-                        if let Ok(name) = entry.file_name().into_string() {
-                            if name.starts_with(file_prefix) {
-                                let mut full_path =
-                                    prefix[..prefix.len() - file_prefix.len()].to_string();
-                                full_path.push_str(&name);
+                        let Ok(name) = entry.file_name().into_string() else {
+                            continue;
+                        };
+                        if name.starts_with(file_prefix) {
+                            let mut full_path =
+                                prefix[..prefix.len() - file_prefix.len()].to_string();
+                            full_path.push_str(&name);
 
-                                if entry.path().is_dir() {
-                                    full_path.push('/');
-                                }
-
-                                candidates.push(rustyline::completion::Pair {
-                                    display: name,
-                                    replacement: full_path,
-                                });
+                            if entry.path().is_dir() {
+                                full_path.push('/');
                             }
+
+                            candidates.push(rustyline::completion::Pair {
+                                display: name,
+                                replacement: full_path,
+                            });
                         }
                     }
                 }
@@ -299,63 +320,6 @@ mod exec {
         };
         opt.open(path)
     }
-
-    pub fn parse_command(line: &str) -> Option<Spec> {
-        let tokens = shlex::split(line)?;
-        let mut cmd = None;
-        let mut args = Vec::new();
-        let mut stdout = None;
-        let mut stderr = None;
-
-        let mut i = 0;
-        while i < tokens.len() {
-            match tokens[i].as_str() {
-                ">" | "1>" => {
-                    if i + 1 >= tokens.len() {
-                        return None;
-                    }
-                    stdout = Some((tokens[i + 1].clone().into(), RedirectMode::Truncate));
-                    i += 2;
-                }
-                ">>" | "1>>" => {
-                    if i + 1 >= tokens.len() {
-                        return None;
-                    }
-                    stdout = Some((tokens[i + 1].clone().into(), RedirectMode::Append));
-                    i += 2;
-                }
-                "2>" => {
-                    if i + 1 >= tokens.len() {
-                        return None;
-                    }
-                    stderr = Some((tokens[i + 1].clone().into(), RedirectMode::Truncate));
-                    i += 2;
-                }
-                "2>>" => {
-                    if i + 1 >= tokens.len() {
-                        return None;
-                    }
-                    stderr = Some((tokens[i + 1].clone().into(), RedirectMode::Append));
-                    i += 2;
-                }
-                tok => {
-                    if cmd.is_none() {
-                        cmd = Some(tok.to_string());
-                    } else {
-                        args.push(tok.to_string());
-                    }
-                    i += 1;
-                }
-            }
-        }
-
-        Some(Spec {
-            cmd: cmd?,
-            args,
-            stdout,
-            stderr,
-        })
-    }
 }
 
 mod command {
@@ -392,6 +356,8 @@ mod command {
 }
 
 mod pipeline {
+    use anyhow::anyhow;
+
     use super::builtin::{Context, Table};
     use super::command::Command;
     use super::exec::{Spec, open_file};
@@ -404,19 +370,7 @@ mod pipeline {
     }
 
     impl Pipeline {
-        pub fn parse(line: &str) -> Option<Pipeline> {
-            let mut stages = Vec::new();
-            for part in line.split('|') {
-                if let Some(spec) = super::exec::parse_command(part.trim()) {
-                    stages.push(spec);
-                } else {
-                    return None;
-                }
-            }
-            Some(Pipeline { stages })
-        }
-
-        pub fn execute(&self, table: &Table) -> i32 {
+        pub fn execute(&self, table: &Table) -> anyhow::Result<i32> {
             let mut previous_stdout: Option<Stdio> = None;
             let mut children = Vec::new();
 
@@ -427,23 +381,26 @@ mod pipeline {
                     Some(Command::Builtin(name)) => {
                         let mut out_writer: Box<dyn Write> = if is_last {
                             if let Some((path, mode)) = &stage.stdout {
-                                Box::new(open_file(path, mode.clone()).unwrap())
+                                Box::new(open_file(path, mode.clone())?)
                             } else {
                                 Box::new(io::stdout())
                             }
                         } else {
-                            let (reader, writer) = std::io::pipe().unwrap();
+                            let (reader, writer) = std::io::pipe()?;
                             previous_stdout = Some(Stdio::from(reader));
                             Box::new(writer)
                         };
                         let mut err_writer: Box<dyn Write> =
                             if let Some((path, mode)) = &stage.stderr {
-                                Box::new(open_file(path, mode.clone()).unwrap())
+                                Box::new(open_file(path, mode.clone())?)
                             } else {
                                 Box::new(io::stderr())
                             };
 
-                        let builtin = table.map.get(&name).unwrap();
+                        let builtin = table
+                            .map
+                            .get(&name)
+                            .ok_or_else(|| anyhow!("tried to get '{}' but couldnt", name))?;
                         let shell = table.get_shell();
                         builtin.run(Context {
                             args: &stage.args,
@@ -462,32 +419,32 @@ mod pipeline {
                             cmd.stdin(prev);
                         }
                         if !is_last {
-                            let (reader, writer) = std::io::pipe().unwrap();
+                            let (reader, writer) = std::io::pipe()?;
                             cmd.stdout(writer);
                             previous_stdout = Some(Stdio::from(reader));
                         } else if let Some((path, mode)) = &stage.stdout {
-                            cmd.stdout(open_file(path, mode.clone()).unwrap());
+                            cmd.stdout(open_file(path, mode.clone())?);
                         }
                         if let Some((path, mode)) = &stage.stderr {
-                            cmd.stderr(open_file(path, mode.clone()).unwrap());
+                            cmd.stderr(open_file(path, mode.clone())?);
                         }
 
-                        let child = cmd.spawn().unwrap();
+                        let child = cmd.spawn()?;
                         children.push(child);
                     }
 
                     None => {
                         eprintln!("{}: command not found", stage.cmd);
-                        return 127;
+                        return Ok(127);
                     }
                 }
             }
 
             let mut last_code = 0;
             for mut c in children {
-                last_code = c.wait().unwrap().code().unwrap_or(128);
+                last_code = c.wait()?.code().unwrap_or(128);
             }
-            last_code
+            Ok(last_code)
         }
     }
 }
